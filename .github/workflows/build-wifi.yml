@@ -1,0 +1,73 @@
+name: Build iDroid + Wi-Fi PR 235 (experimental, CPU rendering)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # macOS is required: parts of iDroid are compiled with Apple's iOS SDK
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Add upstream PR 235 (Wi-Fi state bridge)
+        run: |
+          git config user.name "ci"
+          git config user.email "ci@example.invalid"
+          git fetch https://github.com/tiann/iDroid.git pull/235/head
+          git log --oneline HEAD..FETCH_HEAD
+          git merge --no-edit FETCH_HEAD
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Install build tools
+        run: brew install ninja
+
+      - name: Install Android SDK and NDK 29
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-36" "build-tools;36.0.0" "ndk;29.0.14206865"
+          echo "ANDROID_NDK=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+
+      - name: Build parts
+        run: |
+          set -euo pipefail
+          mkdir -p logs
+          for s in build.sh build-audio.sh build-dns.sh build-installer.sh build-apk.sh; do
+            if [ -f "scripts/$s" ]; then
+              echo "=== $s ==="
+              bash "scripts/$s" 2>&1 | tee "logs/${s%.sh}.log"
+            else
+              echo "skip: scripts/$s not found"
+            fi
+          done
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: idroid-wifi-test-apk
+          path: build/apk/idroid.apk
+          if-no-files-found: error
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: logs/
