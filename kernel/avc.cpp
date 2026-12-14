@@ -217,7 +217,9 @@ struct Video {
                   *api.kCVPixelBufferPixelFormatTypeKey, *api.kCVPixelBufferIOSurfacePropertiesKey};
     Ref values[] = {api.CFNumberCreate(nullptr, 3, &width), api.CFNumberCreate(nullptr, 3, &height),
                     api.CFNumberCreate(nullptr, 3, &pixelFormat),
-                    api.CFDictionaryCreate(nullptr, nullptr, nullptr, 0, nullptr, nullptr)};
+                    // 相册取首帧时，CoreVideo 会向副本追加 IOSurface 属性，需保留键和值。
+                    api.CFDictionaryCreate(nullptr, nullptr, nullptr, 0, api.kCFTypeDictionaryKeyCallBacks,
+                                           api.kCFTypeDictionaryValueCallBacks)};
     Ref attrs = nullptr;
     if (values[0] && values[1] && values[2] && values[3])
       attrs = api.CFDictionaryCreate(nullptr, keys, values, 4, api.kCFTypeDictionaryKeyCallBacks,
