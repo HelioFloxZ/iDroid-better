@@ -163,7 +163,7 @@ final class VideoDecoderLink implements Closeable {
         }
     }
 
-    private static MediaCodec decoder(MediaFormat format) throws IOException {
+    static MediaCodec decoder(MediaFormat format) throws IOException {
         for (MediaCodecInfo info : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
             if (info.isEncoder() || info.isAlias() || !info.isHardwareAccelerated() || info.isSoftwareOnly())
                 continue;
@@ -179,7 +179,41 @@ final class VideoDecoderLink implements Closeable {
         throw new IOException("No hardware AVC decoder");
     }
 
+    // The guest knows the presentation times. A player can wait for each
+    // picture before it submits the next sample, even with B frames.
+    static boolean startDecoder(MediaCodec codec, MediaFormat format) {
+        if (Build.VERSION.SDK_INT >= 31
+                && MediaFormat.MIMETYPE_VIDEO_AVC.equals(format.getString(MediaFormat.KEY_MIME))) {
+            String order = "vendor.qti-ext-dec-picture-order.enable";
+            boolean supported = false;
+            try {
+                supported = codec.getSupportedVendorParameters().contains(order);
+            } catch (IllegalArgumentException | IllegalStateException e) {
+                Log.w(TAG, "Could not query AVC decode order", e);
+            }
+            if (supported) {
+                // 仅在解码器明确支持时请求按解码顺序返回，时间戳标签仍交给客体配对。
+                MediaFormat ordered = new MediaFormat(format);
+                ordered.setInteger(order, 1);
+                try {
+                    codec.configure(ordered, null, null, 0);
+                    codec.start();
+                    return true;
+                } catch (IllegalArgumentException | IllegalStateException e) {
+                    if (e instanceof MediaCodec.CodecException && ((MediaCodec.CodecException) e)
+                            .getErrorCode() == MediaCodec.CodecException.ERROR_RECLAIMED) throw e;
+                    Log.w(TAG, "AVC decode order unavailable, retrying the default configuration", e);
+                    codec.reset();
+                }
+            }
+        }
+        codec.configure(format, null, null, 0);
+        codec.start();
+        return false;
+    }
+
     private final class Session {
+        private boolean decodeOrder;
         private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         private AvcProtocol stream;
         private MediaCodec codec;
@@ -205,8 +239,7 @@ final class VideoDecoderLink implements Closeable {
             if (closed) return;
             codec = decoder(format);
             try {
-                codec.configure(format, null, null, 0);
-                codec.start();
+                decodeOrder = startDecoder(codec, format);
                 Log.i(TAG, "AVC decoder=" + codec.getName());
                 out.writeInt(0);
                 while (!closed) {
@@ -246,12 +279,15 @@ final class VideoDecoderLink implements Closeable {
             }
             // 普通请求只短等第一帧，后续取已就绪的输出。EOS 必须排空延迟帧。
             // MediaCodec may allocate its output buffers at the first IDR.
-            deadline = SystemClock.elapsedRealtime() + (eos ? 3000 : stream.submitted() == 1 ? 250 : 18);
+            // In decode order there is no later input to wake a slow first-picture reader.
+            long waitMs = decodeOrder || stream.submitted() == 1 ? 250 : 18;
+            deadline = SystemClock.elapsedRealtime() + (eos ? 3000 : waitMs);
             long before = delivered;
             while (!closed && !outputEos) {
                 long left = deadline - SystemClock.elapsedRealtime();
                 if (left <= 0) break;
-                long waitUs = eos ? 10000 : delivered == before ? left * 1000 : 0;
+                boolean waiting = decodeOrder ? stream.awaitingLatest() : delivered == before;
+                long waitUs = eos ? 10000 : waiting ? left * 1000 : 0;
                 if (!receive(out, waitUs) && !eos) break;
             }
             if (closed) throw new IOException("AVC link closed");
