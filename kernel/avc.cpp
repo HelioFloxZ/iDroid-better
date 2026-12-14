@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// AVC decoder for the simulated iPhone. The callbacks below run on guest threads
+// AVC and HEVC decoders for the simulated iPhone. The callbacks below run on guest threads
 // with guest TLS. Keep this translation unit freestanding: no host system calls,
 // C++ runtime initialization, or host allocator. Ikernel provides the device fd.
 //
@@ -24,7 +24,7 @@ constexpr unsigned kMaxBytes = 4 * 1024 * 1024, kCapacity = 64, k420v = 0x343230
 constexpr unsigned kDoNotOutput = 2, kAsynchronous = 1, kDropped = 2;
 
 using Factory = int (*)(unsigned, Ref, Ref*);
-static auto original() { return reinterpret_cast<Factory>(kFactory); }
+constexpr unsigned kX420 = 0x78343230;  // 10-bit video-range bi-planar YCbCr
 
 template <class F>
 F symbol(const char* name) {
@@ -50,7 +50,7 @@ struct Api {
   int (*CMDerivedObjectCreate)(Ref, const Table*, Ref, Ref*);
   Video* (*CMBaseObjectGetDerivedStorage)(Ref);
   Dimensions (*CMVideoFormatDescriptionGetDimensions)(Ref);
-  int (*CMVideoFormatDescriptionGetH264ParameterSetAtIndex)(Ref, Size, const uint8_t**, Size*, Size*, int*);
+  int (*getParameterSet)(Ref, Size, const uint8_t**, Size*, Size*, int*);
   Ref (*CMSampleBufferGetDataBuffer)(Ref);
   Size (*CMBlockBufferGetDataLength)(Ref);
   int (*CMBlockBufferCopyDataBytes)(Ref, Size, Size, void*);
@@ -67,7 +67,7 @@ struct Api {
   Size (*CVPixelBufferGetHeightOfPlane)(Ref, Size);
   int (*CVPixelBufferUnlockBaseAddress)(Ref, Size);
 
-  bool load() {
+  bool load(bool hevc) {
 #define RESOLVE(fn) \
   if (!(fn = symbol<decltype(fn)>(#fn))) return false
     RESOLVE(open);
@@ -89,7 +89,10 @@ struct Api {
     RESOLVE(CMDerivedObjectCreate);
     RESOLVE(CMBaseObjectGetDerivedStorage);
     RESOLVE(CMVideoFormatDescriptionGetDimensions);
-    RESOLVE(CMVideoFormatDescriptionGetH264ParameterSetAtIndex);
+    getParameterSet =
+        symbol<decltype(getParameterSet)>(hevc ? "CMVideoFormatDescriptionGetHEVCParameterSetAtIndex"
+                                               : "CMVideoFormatDescriptionGetH264ParameterSetAtIndex");
+    if (!getParameterSet) return false;
     RESOLVE(CMSampleBufferGetDataBuffer);
     RESOLVE(CMBlockBufferGetDataLength);
     RESOLVE(CMBlockBufferCopyDataBytes);
@@ -121,9 +124,11 @@ struct Video {
   Api api;
   Ref session, format;
   int fd;
-  bool stopped;
+  bool stopped, hevc, primeIsCra, skipRasl;
+  unsigned pixelFormat, rowBytes;
   unsigned width, height, submitted, delivered;
-  uint8_t *bytes, *image, *prime;
+  static constexpr Size kChunkRows = 32;
+  uint8_t *bytes, *scratch, *prime;
   Size capacity, primingBytes;
   Pending pending[kCapacity];
 
@@ -171,23 +176,43 @@ struct Video {
       return false;
     width = dim.width;
     height = dim.height;
-    if (!put(0x49415631) || !put(width) || !put(height)) return false;  // IAV1
-    for (int i = 0; i < 2; i++) {
+    if (!put(hevc ? 0x49485631 : 0x49415631) || !put(width) || !put(height)) return false;  // IHV1 / IAV1
+    const Size sets = hevc ? 3 : 2;  // VPS (HEVC only), SPS, PPS
+    const uint8_t* params[3]{};
+    Size sizes[3]{}, count = 1;
+    for (Size i = 0; i < count; i++) {
       const uint8_t* data = nullptr;
-      Size size = 0, count = 0;
+      Size size = 0;
       int length = 0;
-      if (api.CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, i, &data, &size, &count, &length) ||
-          count != 2 || length != 4 || size < 2 || size > 65535 || !data || !put(size) || !writeAll(data, size))
+      if (api.getParameterSet(format, i, &data, &size, &count, &length) || length != 4 || count < sets ||
+          count > (hevc ? 16 : 2) || size < 2 || size > 65535 || !data)
         return false;
+      Size slot = i;
+      if (hevc) {
+        // hvcC may include prefix/suffix SEI alongside the decoder parameter sets.
+        unsigned type = (data[0] >> 1) & 63;
+        if (type == 39 || type == 40) continue;
+        if (type < 32 || type > 34) return false;
+        slot = type - 32;
+      }
+      if (params[slot]) return false;
+      params[slot] = data;
+      sizes[slot] = size;
     }
+    for (Size i = 0; i < sets; i++)
+      if (!params[i] || !put(sizes[i]) || !writeAll(params[i], sizes[i])) return false;
     uint32_t status;
-    if (!get(status) || status != 0) return false;
-    if (!image) image = static_cast<uint8_t*>(api.malloc(width * height * 3 / 2));
-    return image != nullptr;
+    if (!get(status) || (status != 0 && !(hevc && status == 10))) return false;
+    // 重建会话时不能改变既有像素池的位深。P010 与 x420 的有效位均在高 10 位。
+    unsigned next = status == 10 ? kX420 : k420v;
+    if (pixelFormat && pixelFormat != next) return false;
+    pixelFormat = next;
+    rowBytes = width * (pixelFormat == kX420 ? 2 : 1);
+    if (!scratch) scratch = static_cast<uint8_t*>(api.malloc(rowBytes * kChunkRows));
+    return scratch != nullptr;
   }
 
   int attributes() {
-    unsigned pixelFormat = k420v;
     Ref keys[] = {*api.kCVPixelBufferWidthKey, *api.kCVPixelBufferHeightKey,
                   *api.kCVPixelBufferPixelFormatTypeKey, *api.kCVPixelBufferIOSurfacePropertiesKey};
     Ref values[] = {api.CFNumberCreate(nullptr, 3, &width), api.CFNumberCreate(nullptr, 3, &height),
@@ -205,37 +230,55 @@ struct Video {
     return rc;
   }
 
-  int copyImage(Ref buffer) {
-    if (api.CVPixelBufferGetPixelFormatType(buffer) != k420v || api.CVPixelBufferGetPlaneCount(buffer) != 2 ||
-        api.CVPixelBufferLockBaseAddress(buffer, 0))
+  // A single UHD P010 frame occupies nearly 24 MiB. Read tightly packed
+  // planes straight into the locked pool buffer. For padded or discarded
+  // pictures, a small batch of rows is enough.
+  bool readRows(uint8_t* dst, Size stride, Size rows) {
+    if (dst && stride == rowBytes) return readAll(dst, rows * rowBytes);
+    while (rows) {
+      Size n = rows < kChunkRows ? rows : kChunkRows;
+      if (!readAll(scratch, n * rowBytes)) return false;
+      if (dst) {
+        for (Size i = 0; i < n; i++) __builtin_memcpy(dst + i * stride, scratch + i * rowBytes, rowBytes);
+        dst += n * stride;
+      }
+      rows -= n;
+    }
+    return true;
+  }
+
+  int readImage(Ref buffer) {
+    if (api.CVPixelBufferGetPixelFormatType(buffer) != pixelFormat ||
+        api.CVPixelBufferGetPlaneCount(buffer) != 2 || api.CVPixelBufferLockBaseAddress(buffer, 0))
       return kFailed;
     int rc = 0;
-    const uint8_t* src = image;
-    // 管道使用紧凑 NV12，两平面按客体返回的行距分别写入。
+    // 管道使用紧凑 NV12 或 P010，两平面按客体返回的行距分别写入。
     for (int p = 0; p < 2; p++) {
       auto dst = api.CVPixelBufferGetBaseAddressOfPlane(buffer, p);
       Size stride = api.CVPixelBufferGetBytesPerRowOfPlane(buffer, p);
       Size rows = p ? height / 2 : height;
-      if (!dst || stride < width || api.CVPixelBufferGetHeightOfPlane(buffer, p) < rows) {
+      if (!dst || stride < rowBytes || api.CVPixelBufferGetHeightOfPlane(buffer, p) < rows ||
+          !readRows(dst, stride, rows)) {
         rc = kFailed;
         break;
       }
-      for (Size y = 0; y < rows; y++, src += width) __builtin_memcpy(dst + y * stride, src, width);
     }
     if (api.CVPixelBufferUnlockBaseAddress(buffer, 0)) rc = kFailed;
     return rc;
   }
 
   int emit(Pending p) {
-    if (!p.frame) return 0;  // reference frame replayed after a preview drain
     Ref buffer = nullptr;
     int rc = 0;
-    if (!(p.flags & kDoNotOutput)) {
+    if (!p.frame || (p.flags & kDoNotOutput)) {
+      if (!readRows(nullptr, 0, height * 3 / 2)) rc = kFailed;
+      if (!p.frame) return rc;  // reference frame replayed after a preview drain
+    } else {
       Ref pool = api.VTDecoderSessionGetPixelBufferPool(session);
       if (!pool || api.CVPixelBufferPoolCreatePixelBuffer(nullptr, pool, &buffer) || !buffer)
         rc = kFailed;
       else
-        rc = copyImage(buffer);
+        rc = readImage(buffer);
     }
     int sent = api.VTDecoderSessionEmitDecodedFrame(session, p.frame, rc, buffer && !rc ? 0u : kDropped,
                                                     rc ? nullptr : buffer);
@@ -248,7 +291,7 @@ struct Video {
     while (get(tag)) {
       if (!tag) return 0;
       Pending p = pending[tag % kCapacity];
-      if (p.tag != tag || !readAll(image, width * height * 3 / 2)) return kFailed;
+      if (p.tag != tag) return kFailed;
       pending[tag % kCapacity] = {};
       ++delivered;
       if (int rc = emit(p)) return rc;
@@ -301,7 +344,7 @@ int invalidate(Ref obj) {
 void finalize(Ref obj) {
   Video& v = *video(obj);
   v.close();
-  v.api.free(v.image);
+  v.api.free(v.scratch);
   v.api.free(v.bytes);
   v.api.free(v.prime);
   if (v.format) v.api.CFRelease(v.format);
@@ -317,15 +360,30 @@ int start(Ref obj, Ref session, Ref format) {
   return rc ? v.fail(rc) : 0;
 }
 
+enum class Picture { Other, Idr, Cra, Rasl };
+
 // Only the four-byte lengths advertised in the format description are accepted.
-bool annexB(uint8_t* bytes, Size n, bool& idr) {
+bool annexB(uint8_t* bytes, Size n, bool hevc, Picture& picture) {
+  bool seenVcl = false;
   for (Size pos = 0; pos < n;) {
     if (n - pos < 4) return false;
     uint32_t size;
     __builtin_memcpy(&size, bytes + pos, 4);
     size = __builtin_bswap32(size);
     if (!size || size > n - pos - 4) return false;
-    if ((bytes[pos + 4] & 31) == 5) idr = true;
+    if (hevc) {
+      if (size < 2 || (bytes[pos + 4] & 0x80) || !(bytes[pos + 5] & 7)) return false;
+      unsigned type = (bytes[pos + 4] >> 1) & 63;
+      // AUD and SEI can precede the first slice. Classify the picture once.
+      if (type < 32 && !seenVcl) {
+        seenVcl = true;
+        if (type == 19 || type == 20) picture = Picture::Idr;
+        if (type == 21) picture = Picture::Cra;
+        if (type == 8 || type == 9) picture = Picture::Rasl;
+      }
+    } else if ((bytes[pos + 4] & 31) == 5) {
+      picture = Picture::Idr;
+    }
     uint32_t prefix = 0x01000000;
     __builtin_memcpy(bytes + pos, &prefix, 4);
     pos += 4 + size;
@@ -348,21 +406,32 @@ int decode(Ref obj, Ref frame, Ref sample, unsigned flags, unsigned* info) {
     v.bytes = data;
     v.capacity = n;
   }
-  bool idr = false;
-  if (v.api.CMBlockBufferCopyDataBytes(block, 0, n, v.bytes) || !annexB(v.bytes, n, idr)) return kBadData;
+  Picture picture = Picture::Other;
+  if (v.api.CMBlockBufferCopyDataBytes(block, 0, n, v.bytes) || !annexB(v.bytes, n, v.hevc, picture))
+    return kBadData;
 
   // AVPlayer drains the initial preview before continuing the same session.
-  // Re-prime the new codec with that IDR, never emit the preview twice.
+  // Re-prime the new codec without emitting the preview twice.
+  bool access = picture == Picture::Idr || picture == Picture::Cra;
   if (v.fd < 0) {
-    if (!idr && !v.prime) return v.fail(kFailed);
+    if (!access && !v.prime) return v.fail(kFailed);
     v.fd = v.api.connect();
     if (v.fd < 0 || !v.configure()) return v.fail(kFailed);
     v.submitted = v.delivered = 0;
-    if (!idr && v.submit(nullptr, 0, v.prime, v.primingBytes, nullptr)) return kFailed;
+    if (!access) {
+      v.skipRasl = v.primeIsCra;
+      if (v.submit(nullptr, 0, v.prime, v.primingBytes, nullptr)) return kFailed;
+    }
   }
+  // 从 CRA 随机接入时，前导 RASL 可能依赖跳转前的参考帧。只在新链上跳过，
+  // 顺播通过同一个 CRA 时仍须输出这些帧。跳过的帧不占用 Android 的待回传标签。
+  if (access) v.skipRasl = picture == Picture::Cra && v.submitted == 0;
+  if (v.skipRasl && picture == Picture::Rasl)
+    return v.api.VTDecoderSessionEmitDecodedFrame(v.session, frame, 0, kDropped, nullptr);
   v.api.free(v.prime);
   v.prime = nullptr;
-  if (idr) {
+  if (access) {
+    v.primeIsCra = picture == Picture::Cra;
     v.prime = static_cast<uint8_t*>(v.api.malloc(n));
     if (!v.prime) return v.fail(kFailed);
     __builtin_memcpy(v.prime, v.bytes, n);
@@ -408,11 +477,12 @@ constexpr Decoder decoder = {3, start, decode, nullptr, nullptr, nullptr, nullpt
 constexpr Table table = {nullptr, &base, &decoder};
 }  // namespace
 
-int create(unsigned type, Ref allocator, Ref* out) {
+static int create_decoder(unsigned type, Ref allocator, Ref* out, bool hevc) {
+  auto original = reinterpret_cast<Factory>(hevc ? kHevcFactory : kFactory);
   Api api;
-  if (!api.load()) return original()(type, allocator, out);
+  if (!api.load(hevc)) return original(type, allocator, out);
   int fd = api.connect();
-  if (fd < 0) return original()(type, allocator, out);
+  if (fd < 0) return original(type, allocator, out);
   int rc = api.CMDerivedObjectCreate(allocator, &table, api.VTVideoDecoderGetClassID(), out);
   if (rc) {
     api.close(fd);
@@ -421,7 +491,11 @@ int create(unsigned type, Ref allocator, Ref* out) {
   Video* v = api.CMBaseObjectGetDerivedStorage(*out);
   *v = {};
   v->api = api;
+  v->hevc = hevc;
   v->fd = fd;
   return 0;
 }
+
+int create(unsigned type, Ref allocator, Ref* out) { return create_decoder(type, allocator, out, false); }
+int create_hevc(unsigned type, Ref allocator, Ref* out) { return create_decoder(type, allocator, out, true); }
 }  // namespace idroid::avc

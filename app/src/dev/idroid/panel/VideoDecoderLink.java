@@ -31,7 +31,7 @@ import java.io.FileDescriptor;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 
-/** One hardware AVC session at a time on an app-private socket. No panel or camera dependency. */
+/** One hardware AVC or HEVC session at a time on an app-private socket. */
 final class VideoDecoderLink implements Closeable {
     private static final String TAG = "iDroidVideo";
     private static final int EOS = MediaCodec.BUFFER_FLAG_END_OF_STREAM;
@@ -44,6 +44,7 @@ final class VideoDecoderLink implements Closeable {
 
     // The boot may outlive Android's app process. Remember what the running
     // kernel was given, independently of edits to ikernel.args for the next boot.
+    // Keep the AVC marker and socket names when reattaching to an existing boot.
     private static final String ENABLED = "avc.enabled";
 
     static VideoDecoderLink forBoot(File home, boolean requested) {
@@ -53,10 +54,10 @@ final class VideoDecoderLink implements Closeable {
         VideoDecoderLink link = listen(home);
         if (link != null) {
             try {
-                if (!marker.createNewFile()) throw new IOException("Stale AVC marker");
+                if (!marker.createNewFile()) throw new IOException("Stale video decoder marker");
             } catch (IOException e) {
                 link.close();
-                Log.w(TAG, "Cannot record AVC boot, keeping the guest decoder");
+                Log.w(TAG, "Cannot record video decoder boot, keeping the guest decoder");
                 return null;
             }
         }
@@ -73,7 +74,7 @@ final class VideoDecoderLink implements Closeable {
             link.start();
             return link;
         } catch (IOException | RuntimeException e) {
-            Log.w(TAG, "AVC link unavailable, keeping the guest decoder");
+            Log.w(TAG, "Video link unavailable, keeping the guest decoder");
             return null;
         }
     }
@@ -85,7 +86,7 @@ final class VideoDecoderLink implements Closeable {
         try {
             StructStat old = Os.lstat(path.getPath());
             if (!OsConstants.S_ISSOCK(old.st_mode) || old.st_uid != android.os.Process.myUid() || !path.delete())
-                throw new IOException("AVC socket path in use");
+                throw new IOException("Video socket path in use");
         } catch (ErrnoException e) {
             if (e.errno != OsConstants.ENOENT) throw new IOException(e);
         }
@@ -134,7 +135,7 @@ final class VideoDecoderLink implements Closeable {
                 }
             }
         } catch (IOException e) {
-            if (!closed) Log.w(TAG, "AVC listener stopped");
+            if (!closed) Log.w(TAG, "Video listener stopped");
         } finally {
             close();
             try { listener.close(); } catch (IOException ignored) {}
@@ -157,26 +158,33 @@ final class VideoDecoderLink implements Closeable {
         } catch (EOFException ignored) {
             // The guest can abandon a session without draining it, e.g. on a seek.
         } catch (IOException | ErrnoException | RuntimeException e) {
-            if (!closed) Log.w(TAG, "AVC session ended: " + e.getClass().getSimpleName());
+            if (!closed) Log.w(TAG, "Video session ended: " + e.getClass().getSimpleName());
         } finally {
             finished(peer);
         }
     }
 
-    private static MediaCodec decoder(MediaFormat format) throws IOException {
+    private static MediaCodec decoder(MediaFormat format, String mime, boolean tenBit) throws IOException {
         for (MediaCodecInfo info : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
             if (info.isEncoder() || info.isAlias() || !info.isHardwareAccelerated() || info.isSoftwareOnly())
                 continue;
             for (String type : info.getSupportedTypes()) {
-                if (!MediaFormat.MIMETYPE_VIDEO_AVC.equalsIgnoreCase(type)) continue;
+                if (!mime.equalsIgnoreCase(type)) continue;
                 CodecCapabilities caps = info.getCapabilitiesForType(type);
                 if (!caps.isFormatSupported(format)) continue;
+                if (tenBit) {
+                    boolean p010 = false;
+                    for (int color : caps.colorFormats)
+                        if (color == CodecCapabilities.COLOR_FormatYUVP010) p010 = true;
+                    if (!p010) continue;
+                }
                 if (Build.VERSION.SDK_INT >= 30 && caps.isFeatureSupported(CodecCapabilities.FEATURE_LowLatency))
                     format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
                 return MediaCodec.createByCodecName(info.getName());
             }
         }
-        throw new IOException("No hardware AVC decoder");
+        if (tenBit) Log.w(TAG, "No hardware HEVC decoder with advertised P010 output");
+        throw new IOException("No compatible hardware decoder");
     }
 
     private final class Session {
@@ -195,20 +203,29 @@ final class VideoDecoderLink implements Closeable {
             input.fd = socket.getFileDescriptor();
             input.events = (short) OsConstants.POLLIN;
             StructPollfd[] poll = {input};
-            MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, stream.width, stream.height);
-            format.setInteger(MediaFormat.KEY_COLOR_FORMAT, CodecCapabilities.COLOR_FormatYUV420Flexible);
-            format.setByteBuffer("csd-0", stream.sps);
-            format.setByteBuffer("csd-1", stream.pps);
-            packer = new CameraYuv(stream.width, stream.height, 0);
-            pixels = new byte[stream.width * stream.height * 3 / 2];
+            String mime = stream.hevc ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
+            String name = stream.hevc ? (stream.tenBit ? "HEVC Main10" : "HEVC") : "AVC";
+            if (stream.tenBit && Build.VERSION.SDK_INT < 33) {
+                Log.w(TAG, "10-bit HEVC requires P010 support on API 33+");
+                return;
+            }
+            MediaFormat format = MediaFormat.createVideoFormat(mime, stream.width, stream.height);
+            format.setInteger(MediaFormat.KEY_COLOR_FORMAT, stream.tenBit ?
+                    CodecCapabilities.COLOR_FormatYUVP010 : CodecCapabilities.COLOR_FormatYUV420Flexible);
+            if (stream.tenBit)
+                format.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10);
+            format.setByteBuffer("csd-0", stream.csd0);
+            if (!stream.hevc) format.setByteBuffer("csd-1", stream.pps);
             // Only this worker accesses or releases the codec. close() just wakes the socket.
             if (closed) return;
-            codec = decoder(format);
+            codec = decoder(format, mime, stream.tenBit);
             try {
                 codec.configure(format, null, null, 0);
                 codec.start();
-                Log.i(TAG, "AVC decoder=" + codec.getName());
-                out.writeInt(0);
+                if (!stream.tenBit) packer = new CameraYuv(stream.width, stream.height, 0);
+                pixels = new byte[stream.width * stream.height * 3 / (stream.tenBit ? 1 : 2)];
+                Log.i(TAG, name + " decoder=" + codec.getName());
+                out.writeInt(stream.tenBit ? 10 : 0);
                 while (!closed) {
                     // 暂停时只延长两次请求间的等待，读半包或写回受阻仍按 5 秒超时。
                     if (Os.poll(poll, PAUSE_MS) == 0 || closed) return;
@@ -220,7 +237,7 @@ final class VideoDecoderLink implements Closeable {
                 }
             } finally {
                 codec.release();
-                Log.i(TAG, "AVC frames=" + delivered + " submitted=" + stream.submitted());
+                Log.i(TAG, name + " frames=" + delivered + " submitted=" + stream.submitted());
             }
             // The guest can open the next session as soon as it reads the EOS reply.
             // Make the slot available first. The old peer's finally cannot clear a new one.
@@ -254,7 +271,7 @@ final class VideoDecoderLink implements Closeable {
                 long waitUs = eos ? 10000 : delivered == before ? left * 1000 : 0;
                 if (!receive(out, waitUs) && !eos) break;
             }
-            if (closed) throw new IOException("AVC link closed");
+            if (closed) throw new IOException("Video link closed");
             stream.checkReply(outputEos);
         }
 
@@ -286,15 +303,25 @@ final class VideoDecoderLink implements Closeable {
         }
 
         private void copy(Image image) throws IOException {
-            if (image == null || image.getFormat() != ImageFormat.YUV_420_888)
-                throw new IOException("No readable YUV420 image");
+            int expected = stream.tenBit ? ImageFormat.YCBCR_P010 : ImageFormat.YUV_420_888;
+            if (image == null || image.getFormat() != expected) {
+                if (stream.tenBit) Log.w(TAG, "HEVC decoder did not return readable P010");
+                throw new IOException("Unexpected decoder image format");
+            }
             Rect crop = image.getCropRect();
             if (crop.width() != stream.width || crop.height() != stream.height || ((crop.left | crop.top) & 1) != 0)
                 throw new IOException("Unsupported crop");
             Image.Plane[] p = image.getPlanes();
+            if (p.length != 3) throw new IOException("Expected three YUV plane views");
             ByteBuffer y = origin(p[0], crop.left, crop.top);
             ByteBuffer u = origin(p[1], crop.left / 2, crop.top / 2);
             ByteBuffer v = origin(p[2], crop.left / 2, crop.top / 2);
+            if (stream.tenBit) {
+                if (p[0].getPixelStride() != 2 || p[1].getPixelStride() != 4 || p[2].getPixelStride() != 4)
+                    throw new IOException("Bad P010 pixel strides");
+                stream.packP010(pixels, y, p[0].getRowStride(), u, p[1].getRowStride(), v, p[2].getRowStride());
+                return;
+            }
             packer.copy(pixels, 0, y, p[0].getRowStride(), p[0].getPixelStride(),
                     u, p[1].getRowStride(), p[1].getPixelStride(),
                     v, p[2].getRowStride(), p[2].getPixelStride());

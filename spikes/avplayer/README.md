@@ -1,6 +1,6 @@
-# Trying the experimental Android AVC decoder
+# Trying the experimental Android AVC and HEVC decoders
 
-The phone app can start a hardware decoder for H.264 samples submitted to the
+The phone app can start a hardware decoder for H.264 or H.265 samples submitted to the
 guest's VideoToolbox service. An application continues to use AVPlayer. The
 guest still opens the file, parses the container, runs the playback clock and
 presents the pictures. Only compressed access units and decoded pixels cross
@@ -8,14 +8,16 @@ the link. No new Android permissions or network listeners are needed.
 
 ## Enable for one test boot
 
-Build the APK from this branch. On an Android 10+ device with a hardware AVC
-decoder, use the iPhone14,7 guest (24B156). Add `--avc-decoder` on its own line
+Build the APK from this branch. On an Android 10+ device with a compatible
+hardware decoder, use the iPhone14,7 guest (24B156). Add `--avc-decoder` for
+H.264, `--hevc-decoder` for H.265 or both flags on separate lines
 in [files/ikernel.args](../../docs/development.md#configuring-and-inspecting-the-apps-boot)
-and start a fresh boot. Remove that line and reboot the guest to turn it off.
-The default is off. A command-line kernel on its own has no Android listener.
+and start a fresh boot. Remove the flags and reboot the guest to turn them off.
+Both default to off. A command-line kernel on its own has no Android listener.
 
-Look for `registered Android AVC decoder` in the kernel log. This only proves
-registration. Confirm a hardware component and frame counts with
+Look for `registered Android AVC decoder` or `registered Android HEVC decoder`
+in the kernel log. This only proves registration. Confirm a hardware component
+and frame counts with
 `adb logcat -s iDroidVideo:I` or the test app's records in
 `adb shell dumpsys media.metrics`. A short initial session can decode one
 preview picture before the main playback session starts.
@@ -67,7 +69,41 @@ for i in range(180):
 grep '^frame=' build/avc/player.log | cut -d' ' -f3,4 | tr -d '\r' | diff -u build/avc/reference -
 ```
 
-### Range and reconnection checks
+## Exercise HEVC
+
+Use the same player and job with the following 144-frame test clip. Set
+`pix=yuv420p` for Main or `pix=yuv420p10le` for Main 10. For 10-bit output
+add `-DPLAYER_MAIN10=1` to the clang command above and sign the rebuilt player.
+The 10-bit path requires Android 13+ and a hardware decoder that advertises
+P010 and returns readable P010 images. If either check fails after admission,
+the session fails. There is no conversion to 8-bit.
+
+```sh
+pix=yuv420p10le
+ffmpeg -f lavfi -i "testsrc2=size=1920x1080:rate=24:duration=6,format=$pix" \
+  -an -c:v libx265 -preset ultrafast -crf 22 -pix_fmt "$pix" -color_range tv \
+  -x265-params scenecut=0:open-gop=0:keyint=240:min-keyint=1:bframes=3:b-adapt=0:range=limited \
+  -forced-idr 1 -force_key_frames 2,3 -tag:v hvc1 -movflags +faststart build/avc/hevc.mp4
+```
+
+Install `hevc.mp4` as `/usr/local/film.mp4`. For 4K, repeat with
+`size=3840x2160`. Expect `format=34323076` (420v) for Main or
+`format=78343230` (x420) for Main 10. To adapt the reference above, decode
+with `-pix_fmt nv12` or `-pix_fmt p010le` in place of `-vf extractplanes=y`.
+Read 144 frames at 24 fps. Hash the first `width * height * bytes` bytes of
+each frame, then skip half as many bytes for the UV plane. Use one byte per
+sample for NV12 and two for P010. Both P010 and x420 store each sample in the
+high ten bits of a little-endian word. Compare by display PTS and count any
+missing timestamps separately, especially when hashing 4K frames.
+
+To exercise an open GOP, use `open-gop=1:keyint=72:min-keyint=72` in place of
+`open-gop=0:keyint=240:min-keyint=1` and remove `-forced-idr 1 -force_key_frames 2,3`.
+Check uninterrupted playback across the CRA at 3 seconds, including the
+leading pictures displayed just before it. Then use an AVPlayer client to
+seek from 2 seconds to 4 seconds with zero tolerance and check the remaining
+48 frames against the same reference.
+
+## Range and reconnection checks
 
 For a full-range source, generate a clip with black and white patches plus
 a moving edge. Replace the movie in the disposable guest and repeat the test:
@@ -86,15 +122,16 @@ When the Android app process exits while the guest stays up, the next app
 process reads the running boot's `avc.enabled` marker and reopens the listener.
 Check with a new playback session after reattaching to that panel. Editing
 `ikernel.args` should only affect the next boot. Starting a guest with the
-flag removed clears the marker. An in-flight decode cannot survive losing
-its Android codec.
+last decoder flag removed clears the marker. An in-flight decode cannot
+survive losing its Android codec.
 
 ## How it works and where it stops
 
 * The existing process-local probe observes decoder registration in
-  `videocodecd`. It substitutes the factory only for the matching `avc1`
-  registration and then retires. The cache fingerprint, executable mappings
-  and expected factory address guard the version-specific ABI. The registration
+  `videocodecd`. It substitutes the selected `avc1` and/or `hvc1` factories
+  and retires once all requested registrations match. The cache fingerprint,
+  executable mappings and expected factory address guard the version-specific
+  ABI. The registration
   point and resolver are guest exports. The factory argument was observed at
   registration. No on-disk firmware changes are made. Explicit debugger probes
   and pokes take priority.
@@ -103,15 +140,21 @@ its Android codec.
   Missing symbols, an absent listener or a busy slot at creation leave the
   original factory in charge. A configuration or decoding failure after that
   point is returned to VideoToolbox. There is no seamless mid-stream fallback.
-* One same-UID client at a time. The listener sends a one-byte admission
-  acknowledgement. The IAV1 stream uses big-endian 32-bit words. The header
-  gives magic, width, height and two length-prefixed parameter sets. After a
-  zero status, each request sends size, tag and Annex B bytes. Zero size drains
-  the decoder. Each reply has zero or more tagged NV12 pictures and a zero
-  terminator. Tags tie reordered output to the correct guest frame tokens.
-* Intended for fixed-size, even, 8-bit 4:2:0 AVC with a single SPS/PPS pair and
-  four-byte NAL lengths. The path copies pixels to the guest's 420v pool.
-  It supports an initial preview drain and a fresh IDR after a seek. It does
-  not retain an arbitrary GOP across drains. A pause over five minutes can
-  end the connection. HEVC, HDR, protected content, audio sync and compositor
-  behavior are outside this test.
+* Both codecs share one same-UID client slot. The listener sends a one-byte
+  admission acknowledgement. Wire integers are big-endian 32-bit words.
+  The header gives magic, width, height and length-prefixed parameter sets.
+  IAV1 carries SPS/PPS for AVC. IHV1 carries VPS/SPS/PPS for HEVC. Optional
+  prefix and suffix SEI entries in hvcC are skipped. The decoder replies with
+  0 for NV12 or 10 for P010 (HEVC only). Each request sends size, tag and
+  Annex B bytes. Zero size drains the decoder. Each reply has zero or more
+  tagged pictures and a zero terminator. Tags tie reordered output to the
+  correct guest frame tokens.
+* Fixed, even dimensions, 4:2:0, one set of parameters and four-byte NAL
+  lengths. AVC and HEVC Main use the guest's 420v pool. Ten-bit HEVC uses
+  x420. The link copies decoded pixels and supports an initial preview drain
+  and a fresh IDR or HEVC CRA after a seek. When restarting on a CRA, the
+  decoder skips RASL pictures that may need earlier references. During
+  continuous playback it preserves those pictures. The link does not retain
+  an arbitrary GOP across drains. A pause over five minutes can end the
+  connection. HDR, protected content, audio sync and compositor behavior
+  are outside this test.

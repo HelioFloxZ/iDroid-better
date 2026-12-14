@@ -7,9 +7,10 @@ import java.io.DataInputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Arrays;
 
-/** IAV1 framing and decoder bookkeeping only. No Android runtime or hardware required. */
+/** IAV1/IHV1 framing, levels and decoder bookkeeping. No Android runtime or hardware required. */
 public final class AvcProtocolTest {
     private static final byte[] IDR = {0, 0, 0, 1, 0x65, 9};
     private static final byte[] SLICE = {0, 0, 1, 0x41, 8};
@@ -66,8 +67,74 @@ public final class AvcProtocolTest {
         }
     }
 
+    // x265 testsrc2 at 322x194: coded dimensions include a conformance window.
+    private static final String SPS8 = "42010101600000030090000003000003003ca00a480c9c926595924932bc05a02000000300200000030321";
+    private static final String SPS10 = "42010102200000030090000003000003003ca00a480c9c9236595924932bc05a020000030002000003003210";
+
+    private static byte[] hex(String s) {
+        byte[] b = new byte[s.length() / 2];
+        for (int i = 0; i < b.length; i++) b[i] = (byte) Integer.parseInt(s.substring(i * 2, i * 2 + 2), 16);
+        return b;
+    }
+
+    private static ByteBuffer hevc(String sps) {
+        ByteBuffer data = ByteBuffer.allocate(1024).putInt(0x49485631).putInt(322).putInt(194);
+        for (String nal : new String[]{"40010c", sps, "4401c172b46240"}) data.putInt(nal.length() / 2).put(hex(nal));
+        return data;
+    }
+
+    private static void hevc() throws IOException {
+        byte[] idr = hex("000000012601ab");
+        ByteBuffer data = hevc(SPS8);
+        sample(data, 1, idr);
+        AvcProtocol stream = open(data.putInt(0));
+        byte[] config = hex("0000000140010c00000001" + SPS8 + "000000014401c172b46240");
+        if (!stream.hevc || stream.tenBit || !stream.csd0.equals(ByteBuffer.wrap(config)))
+            throw new AssertionError("HEVC Main configuration");
+        submit(stream, 1, idr);
+        if (stream.readSample() != 0 || stream.takeTag(1000) != 1) throw new AssertionError("HEVC EOS");
+        stream.checkReply(true);
+        reject("wrong VPS", IOException.class, () -> open(hevc(SPS8).put(16, (byte) 0x42)));
+        reject("bad HEVC temporal ID", IOException.class, () -> open(hevc(SPS8).put(17, (byte) 0)));
+        reject("short SPS", IOException.class, () -> open(hevc("420101")));
+        reject("bad SPS escape", IOException.class, () -> open(hevc(SPS8.replace("00000300", "00000304"))));
+        reject("wrong HEVC dimensions", IOException.class, () -> open(hevc(SPS10).putInt(8, 192)));
+        reject("4:2:2", IOException.class, () -> open(hevc("4201010408000003009d0800000300003cb00a480c9c93b6")));
+        reject("12-bit", IOException.class, () -> open(hevc("420101040800000300998800000300003ca00a480c9c9214a5")));
+        reject("short HEVC NAL", IOException.class, () -> open(hevc(SPS8).putInt(5).putInt(1).put(IDR)).readSample());
+    }
+
+    private static void p010() throws IOException {
+        AvcProtocol stream = open(hevc(SPS10));
+        if (!stream.hevc || !stream.tenBit) throw new AssertionError("HEVC Main 10");
+        int w = stream.width, h = stream.height, pitch = 2 * w + 28;
+        int luma = w * h, start = 8, uv = start + pitch * h;
+        ByteBuffer source = ByteBuffer.allocate(uv + (h / 2 - 1) * pitch + 2 * w).order(ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i < luma * 3 / 2; i++)
+            source.putShort(start + (i / w) * pitch + (i % w) * 2, (short) (i << 6));
+        ByteBuffer y = source.duplicate(), u = source.duplicate(), v = source.duplicate();
+        y.position(start);
+        u.position(uv);
+        u.limit(source.capacity() - 2); // last Cr only accessible in its own view
+        v.position(uv + 2);
+        byte[] pixels = new byte[3 * luma];
+        reject("short stride", IOException.class, () -> stream.packP010(pixels, y, 1, u, pitch, v, pitch));
+        stream.packP010(pixels, y, pitch, u, pitch, v, pitch);
+        ByteBuffer packed = ByteBuffer.wrap(pixels).order(ByteOrder.LITTLE_ENDIAN);
+        for (boolean fullRange : new boolean[]{false, true}) {
+            stream.toVideoRange(pixels, fullRange);
+            for (int i = 0; i < pixels.length / 2; i++) {
+                int level = i & 1023;
+                if (fullRange) level = 64 + (int) Math.round(level * (i < luma ? 876 : 896) / 1023.0);
+                if (packed.getShort(2 * i) != (short) (level << 6)) throw new AssertionError("x420 sample " + i);
+            }
+        }
+    }
+
     public static void main(String[] args) throws IOException {
         videoRange();
+        hevc();
+        p010();
         ByteBuffer data = header();
         sample(data, 1, IDR);
         sample(data, 2, SLICE);

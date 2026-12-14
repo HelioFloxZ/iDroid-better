@@ -9,20 +9,32 @@
 #include <stdio.h>
 #include <unistd.h>
 
+#if PLAYER_MAIN10
+#define OUTPUT_FORMAT kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+#else
+#define OUTPUT_FORMAT kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+#endif
+
 static int inspect(CVPixelBufferRef image, unsigned* hash, int* range) {
-  if (CVPixelBufferGetPixelFormatType(image) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+  if (CVPixelBufferGetPixelFormatType(image) != OUTPUT_FORMAT ||
       CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly)) return 0;
   size_t width = CVPixelBufferGetWidth(image), height = CVPixelBufferGetHeight(image);
   size_t stride = CVPixelBufferGetBytesPerRowOfPlane(image, 0);
   const unsigned char* base = CVPixelBufferGetBaseAddressOfPlane(image, 0);
-  int ok = base && width && height && stride >= width;
+  const int bytes = OUTPUT_FORMAT == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ? 2 : 1;
+  int ok = base && width && height && stride >= width * bytes;
   // 只取有效的亮度像素。行尾填充不属于画面，不参与哈希。
   unsigned value = 2166136261u;
-  int lo = 255, hi = 0;
+  int lo = 1023, hi = 0;
   for (size_t y = 0; ok && y < height; ++y) {
     for (size_t x = 0; x < width; ++x) {
-      int v = base[y * stride + x];
+      const unsigned char* sample = base + y * stride + x * bytes;
+      int v = sample[0];
       value = (value ^ v) * 16777619u;
+      if (bytes == 2) {
+        value = (value ^ sample[1]) * 16777619u;
+        v = (v | (sample[1] << 8)) >> 6;
+      }
       if (v < lo) lo = v;
       if (v > hi) hi = v;
     }
@@ -38,7 +50,8 @@ static int play(AVPlayer* player, AVPlayerItem* item, AVPlayerItemVideoOutput* o
   [player play];
   while (CFAbsoluteTimeGetCurrent() < limit) {
     @autoreleasepool {
-      if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, 0) == kCFRunLoopRunFinished) usleep(10000);
+      // Leave time to hash two bytes per pixel even at UHD.
+      if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.002, 0) == kCFRunLoopRunFinished) usleep(2000);
       if (item.status == AVPlayerItemStatusFailed || player.status == AVPlayerStatusFailed) return 1;
       if (item.status != AVPlayerItemStatusReadyToPlay) continue;
       CMTime now = player.currentTime, when;
@@ -56,7 +69,8 @@ static int play(AVPlayer* player, AVPlayerItem* item, AVPlayerItemVideoOutput* o
           if (frames && hash != prev) ++changes;
           prev = hash;
           last = pts;
-          printf("frame=%u pos=%.4f pts=%.4f y=%08x range=%d\n", ++frames, pos, pts, hash, range);
+          printf("frame=%u pos=%.4f pts=%.4f y=%08x range=%d format=%08x\n",
+                 ++frames, pos, pts, hash, range, (unsigned)OUTPUT_FORMAT);
         }
       }
       if (duration > 0 && pos >= duration - 0.05 && player.rate == 0) {
@@ -74,8 +88,7 @@ int main(void) {
   @autoreleasepool {
     NSURL* url = [NSURL fileURLWithPath:@"/usr/local/film.mp4"];
     AVPlayerItem* item = [AVPlayerItem playerItemWithURL:url];
-    NSDictionary* attrs = @{(NSString*)kCVPixelBufferPixelFormatTypeKey:
-                            @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)};
+    NSDictionary* attrs = @{(NSString*)kCVPixelBufferPixelFormatTypeKey: @(OUTPUT_FORMAT)};
     AVPlayerItemVideoOutput* output = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:attrs];
     if (!item || !output) return 1;
     [item addOutput:output];

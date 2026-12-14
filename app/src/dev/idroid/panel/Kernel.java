@@ -30,6 +30,7 @@ final class Kernel {
     static volatile BootStats stats;
     private static Process process;  // the first ikernel process (launchd), if this app process started it
     private static final String AVC_DECODER = "--avc-decoder";
+    private static final String HEVC_DECODER = "--hevc-decoder";
     private static VideoDecoderLink video;  // owned by this boot, not by an Activity
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
     private static final Object bootLock = new Object();  // a boot beginning and a watcher reporting do not cross
@@ -68,7 +69,7 @@ final class Kernel {
         stats = boot;
         File home = home(c);
         java.util.List<String> extra = lines(new File(home, "ikernel.args"));
-        boolean avc = takeAvcOption(extra);
+        java.util.List<String> decoders = takeDecoderOptions(extra);
         Integer override = overridePort(extra);
         int port = override != null ? override : freePorts();
         HomeReady.forget(c);  // the new system says again when its Home Screen is up
@@ -153,8 +154,8 @@ final class Kernel {
         ended.delete();  // what an earlier system said as it ended
         final int thisBoot = generation;
         if (device == Device.PHONE) {
-            video = VideoDecoderLink.forBoot(home, avc);
-            if (video != null) cmd.add(beforeExtra, AVC_DECODER);
+            video = VideoDecoderLink.forBoot(home, !decoders.isEmpty());
+            if (video != null) cmd.addAll(beforeExtra, decoders);
         }
         try {
             process = new ProcessBuilder(cmd)
@@ -179,14 +180,13 @@ final class Kernel {
         }
     }
 
-    // Extract this value-less flag before the option/value scans for the panel and GPU.
+    // Extract these value-less flags before the option/value scans for the panel and GPU.
     // A value or an argument to a guest executable is not a request to start a listener.
-    private static boolean takeAvcOption(java.util.List<String> args) {
-        boolean requested = false;
+    private static java.util.List<String> takeDecoderOptions(java.util.List<String> args) {
+        java.util.List<String> requested = new java.util.ArrayList<>();
         for (int i = 0; i < args.size() && args.get(i).startsWith("-"); ) {
-            if (AVC_DECODER.equals(args.get(i))) {
-                args.remove(i);
-                requested = true;
+            if (AVC_DECODER.equals(args.get(i)) || HEVC_DECODER.equals(args.get(i))) {
+                requested.add(args.remove(i));
             } else i += 2;
         }
         return requested;
