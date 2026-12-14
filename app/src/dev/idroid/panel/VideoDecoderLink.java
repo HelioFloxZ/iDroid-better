@@ -308,7 +308,7 @@ final class VideoDecoderLink implements Closeable {
                 if (!receive(out, waitUs) && !eos) break;
             }
             if (closed) throw new IOException("Video link closed");
-            stream.checkReply(outputEos);
+            stream.checkReply(outputEos, decodeOrder);
         }
 
         private boolean receive(DataOutputStream out, long waitUs) throws IOException {
