@@ -29,6 +29,8 @@ final class Kernel {
     static volatile int panelPort = PanelLink.PORT;
     static volatile BootStats stats;
     private static Process process;  // the first ikernel process (launchd), if this app process started it
+    private static final String AVC_DECODER = "--avc-decoder";
+    private static VideoDecoderLink video;  // owned by this boot, not by an Activity
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
     private static final Object bootLock = new Object();  // a boot beginning and a watcher reporting do not cross
 
@@ -62,6 +64,7 @@ final class Kernel {
         stats = boot;
         File home = home(c);
         java.util.List<String> extra = lines(new File(home, "ikernel.args"));
+        boolean avc = takeAvcOption(extra);
         Integer override = overridePort(extra);
         int port = override != null ? override : freePorts();
         HomeReady.forget(c);  // the new system says again when its Home Screen is up
@@ -136,6 +139,7 @@ final class Kernel {
             cmd.add("--panel-port");
             cmd.add(String.valueOf(port));
         }
+        int beforeExtra = cmd.size();
         cmd.addAll(extra);
         boolean requestsGpu = BootStats.requestsGpu(cmd);
         if (device.ios()) Locales.apply(c, new File(home, "root"));  // Android's languages, region, clock format
@@ -144,6 +148,16 @@ final class Kernel {
         File ended = new File(home, "ikernel.reboot");
         ended.delete();  // what an earlier system said as it ended
         final int thisBoot = generation;
+        if (avc && device == Device.PHONE) {
+            try {
+                VideoDecoderLink link = new VideoDecoderLink(new File(home, "avc.sock"));
+                link.start();
+                video = link;
+                cmd.add(beforeExtra, AVC_DECODER);
+            } catch (IOException | RuntimeException e) {
+                Log.w(TAG, "AVC link unavailable, keeping the guest decoder");
+            }
+        }
         try {
             process = new ProcessBuilder(cmd)
                     .directory(home)
@@ -162,7 +176,28 @@ final class Kernel {
             watchEnd(c.getApplicationContext(), process, ended, thisBoot);
             return State.RUNNING;
         } catch (IOException e) {
+            closeVideo();
             return launchFailed(c, boot, "cannot start ikernel", e);
+        }
+    }
+
+    // Extract this value-less flag before the option/value scans for the panel and GPU.
+    // A value or an argument to a guest executable is not a request to start a listener.
+    private static boolean takeAvcOption(java.util.List<String> args) {
+        boolean requested = false;
+        for (int i = 0; i < args.size() && args.get(i).startsWith("-"); ) {
+            if (AVC_DECODER.equals(args.get(i))) {
+                args.remove(i);
+                requested = true;
+            } else i += 2;
+        }
+        return requested;
+    }
+
+    private static void closeVideo() {
+        if (video != null) {
+            video.close();
+            video = null;
         }
     }
 
@@ -352,6 +387,10 @@ final class Kernel {
             } catch (InterruptedException e) {
                 return;
             }
+            synchronized (Kernel.class) {
+                if (process != p) return;  // an old watcher must not stop a newer boot's listener
+                closeVideo();  // includes an unexpected exit, with no reboot marker
+            }
             boolean restart;
             synchronized (bootLock) {
                 if (boot != generation) return;  // a later boot owns the marker and the screen
@@ -505,6 +544,7 @@ final class Kernel {
      * ended in HOST_EXIT_MS is killed. Not on the main thread: boot's callers run it on their own.
      */
     private static void killAll() {
+        closeVideo();  // new boot, device switch or shutdown
         long began = android.os.SystemClock.uptimeMillis();
         File[] entries = new File("/proc").listFiles();
         if (entries == null) return;

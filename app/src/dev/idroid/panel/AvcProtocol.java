@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package dev.idroid.panel;
+
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.HashSet;
+
+/** Per-connection IAV1 framing. All integers are big-endian unsigned 32-bit words. */
+final class AvcProtocol {
+    private static final int MAX_SAMPLE = 4 * 1024 * 1024;
+    private static final int MAX_PENDING = 64;
+    final int width, height;
+    final ByteBuffer sps, pps;
+    private final DataInputStream in;
+    private final HashSet<Long> pending = new HashSet<>();
+    private byte[] data = new byte[0];
+    private int size = -1; // -1 between samples, 0 after the drain request
+    private long submitted;
+
+    AvcProtocol(DataInputStream in) throws IOException {
+        this.in = in;
+        if (in.readInt() != 0x49415631) throw new IOException("Bad IAV1 header");
+        width = in.readInt();
+        height = in.readInt();
+        if (width <= 0 || height <= 0 || ((width | height) & 1) != 0 ||
+                width > 4096 || height > 4096 || width * height > 4096 * 2304)
+            throw new IOException("Bad dimensions");
+        sps = parameter(7);
+        pps = parameter(8);
+    }
+
+    // Only the parameter sets arrive without Annex B start codes.
+    private ByteBuffer parameter(int type) throws IOException {
+        int length = in.readInt();
+        if (length < 2 || length > 65535) throw new IOException("Bad parameter size");
+        byte[] bytes = new byte[4 + length];
+        bytes[3] = 1;
+        in.readFully(bytes, 4, length);
+        if ((bytes[4] & 0x9f) != type) throw new IOException("Bad parameter type");
+        return ByteBuffer.wrap(bytes);
+    }
+
+    int readSample() throws IOException {
+        if (size != -1) throw new IOException("Unexpected AVC request");
+        size = in.readInt();
+        if (size == 0) return 0; // no tag or payload
+        if (size < 4 || size > MAX_SAMPLE) throw new IOException("Bad access unit size");
+        if (Integer.toUnsignedLong(in.readInt()) != submitted + 1) throw new IOException("Bad input tag");
+        if (size > data.length) data = new byte[Math.min(MAX_SAMPLE, size * 2)];
+        in.readFully(data, 0, size);
+        if (data[0] != 0 || data[1] != 0 ||
+                !(data[2] == 1 || (size >= 5 && data[2] == 0 && data[3] == 1)))
+            throw new IOException("Expected Annex B access unit");
+        return size;
+    }
+
+    // The decoder can return older frames while we wait for an input buffer. Register
+    // the new tag only once the buffer is available.
+    long putSample(ByteBuffer buffer) throws IOException {
+        if (size <= 0 || buffer == null || size > buffer.remaining() || pending.size() >= MAX_PENDING)
+            throw new IOException("Decoder capacity exceeded");
+        buffer.put(data, 0, size);
+        size = -1;
+        long pts = ++submitted * 1000;
+        pending.add(pts);
+        return pts;
+    }
+
+    long submitted() { return submitted; }
+
+    int takeTag(long pts) throws IOException {
+        // B 帧可能改变输出顺序，按原时间戳找回 tag，禁止重复回传。
+        if (!pending.remove(pts)) throw new IOException("Unmatched output timestamp");
+        return (int) (pts / 1000);
+    }
+
+    void checkReply(boolean outputEos) throws IOException {
+        if (outputEos != (size == 0) || (outputEos && !pending.isEmpty()))
+            throw new IOException("Incomplete AVC drain");
+    }
+}
