@@ -15,6 +15,53 @@
 #define OUTPUT_FORMAT kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
 #endif
 
+#if PLAYER_CRC32
+#include <zlib.h>
+
+// This sample has a single reader. The UV checksum belongs to the same locked frame.
+static unsigned uv_crc;
+
+static int inspect(CVPixelBufferRef image, unsigned* hash, int* range) {
+  if (CVPixelBufferGetPixelFormatType(image) != OUTPUT_FORMAT || CVPixelBufferGetPlaneCount(image) != 2 ||
+      CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly)) return 0;
+  const int bytes = OUTPUT_FORMAT == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ? 2 : 1;
+  size_t w = CVPixelBufferGetWidth(image), h = CVPixelBufferGetHeight(image);
+  size_t row = w * bytes;
+  unsigned checks[2] = {};
+  int ok = w > 0 && w <= 4096 && h > 0 && h <= 4096;
+  int lo = 1023, hi = 0;
+  for (int p = 0; ok && p < 2; ++p) {
+    size_t lines = h >> p;
+    size_t stride = CVPixelBufferGetBytesPerRowOfPlane(image, p);
+    const unsigned char* base = CVPixelBufferGetBaseAddressOfPlane(image, p);
+    if (!base || stride < row || CVPixelBufferGetHeightOfPlane(image, p) < lines) {
+      ok = 0;
+      break;
+    }
+    if (stride == row) {
+      checks[p] = crc32(0, base, lines * row);
+    } else {
+      for (size_t i = 0; i < lines; ++i)
+        checks[p] = crc32(checks[p], base + i * stride, row);
+    }
+    if (!p) {
+      // 仅抽样估计亮度范围，两个 CRC 均覆盖完整可见平面。
+      for (size_t y = 0; y < h; y += 16) {
+        for (size_t x = 0; x < w; x += 16) {
+          const unsigned char* s = base + y * stride + x * bytes;
+          int v = bytes == 2 ? (s[0] | (s[1] << 8)) >> 6 : s[0];
+          if (v < lo) lo = v;
+          if (v > hi) hi = v;
+        }
+      }
+    }
+  }
+  *range = hi - lo;
+  *hash = checks[0];
+  uv_crc = checks[1];
+  return !CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly) && ok;
+}
+#else
 static int inspect(CVPixelBufferRef image, unsigned* hash, int* range) {
   if (CVPixelBufferGetPixelFormatType(image) != OUTPUT_FORMAT ||
       CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly)) return 0;
@@ -43,6 +90,7 @@ static int inspect(CVPixelBufferRef image, unsigned* hash, int* range) {
   *range = hi - lo;
   return !CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly) && ok;
 }
+#endif
 
 static int play(AVPlayer* player, AVPlayerItem* item, AVPlayerItemVideoOutput* output) {
   double first = -1, last = -1, limit = CFAbsoluteTimeGetCurrent() + 45;
@@ -69,8 +117,13 @@ static int play(AVPlayer* player, AVPlayerItem* item, AVPlayerItemVideoOutput* o
           if (frames && hash != prev) ++changes;
           prev = hash;
           last = pts;
+#if PLAYER_CRC32
+          printf("frame=%u pos=%.4f pts=%.4f y=%08x range=%d format=%08x crc32uv=%08x\n",
+                 ++frames, pos, pts, hash, range, (unsigned)OUTPUT_FORMAT, uv_crc);
+#else
           printf("frame=%u pos=%.4f pts=%.4f y=%08x range=%d format=%08x\n",
                  ++frames, pos, pts, hash, range, (unsigned)OUTPUT_FORMAT);
+#endif
         }
       }
       if (duration > 0 && pos >= duration - 0.05 && player.rate == 0) {

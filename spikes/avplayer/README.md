@@ -96,6 +96,27 @@ sample for NV12 and two for P010. Both P010 and x420 store each sample in the
 high ten bits of a little-endian word. Compare by display PTS and count any
 missing timestamps separately, especially when hashing 4K frames.
 
+### Check both planes
+
+For the six-second HEVC clips above, build the player with
+`-DPLAYER_CRC32=1 -lz`. Keep `-DPLAYER_MAIN10=1` for 10-bit clips only.
+Sign the executable again and repeat the same playback job. In this mode
+`y` and `crc32uv` are separate CRC32 checksums of all visible bytes in
+the Y and interleaved UV planes, excluding row padding. The printed
+brightness range is a sampled diagnostic. Copy the log back to the host
+and run the reference check with Python 3, FFmpeg and ffprobe.
+
+```sh
+python3 spikes/avplayer/check-planes.py build/avc/hevc.mp4 build/avc/player.log --complete
+```
+
+Use `--complete` to require all 144 display timestamps in one run. Omit it
+to check the pixels that the polling client actually observed and report
+the missing count. Compare the latter with the Android component's output
+count separately. A complete decode can still leave gaps in the polling log.
+
+### Open GOP and seeking
+
 To exercise an open GOP, use `open-gop=1:keyint=72:min-keyint=72` in place of
 `open-gop=0:keyint=240:min-keyint=1` and remove `-forced-idr 1 -force_key_frames 2,3`.
 Check uninterrupted playback across the CRA at 3 seconds, including the
