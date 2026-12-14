@@ -151,7 +151,8 @@ public final class AvcProtocolTest {
         reject("early EOS", IOException.class, () -> stream.checkReply(true));
         reject("fractional tag", IOException.class, () -> stream.takeTag(1001));
         reject("unknown tag", IOException.class, () -> stream.takeTag(4000));
-        if (stream.takeTag(1000) != 1 || stream.takeTag(3000) != 3) throw new AssertionError("B-frame order");
+        if (stream.takeTag(1000) != 1 || !stream.awaitingLatest()) throw new AssertionError("late picture");
+        if (stream.takeTag(3000) != 3 || stream.awaitingLatest()) throw new AssertionError("latest picture");
         reject("duplicate output", IOException.class, () -> stream.takeTag(3000));
         if (stream.readSample() != 0) throw new AssertionError("drain request");
         reject("missing EOS", IOException.class, () -> stream.checkReply(false));

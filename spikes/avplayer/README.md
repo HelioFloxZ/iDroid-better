@@ -22,6 +22,12 @@ and frame counts with
 `adb shell dumpsys media.metrics`. A short initial session can decode one
 preview picture before the main playback session starts.
 
+For a client that waits for each picture before sending the next sample,
+run the [AVC decode-order test](order.md). On API 31+ the bridge asks for
+decode order only if the AVC component advertises the corresponding
+parameter. The guest retains the presentation clock. Components without
+that parameter can still buffer pictures until another sample arrives.
+
 ## Exercise AVPlayer
 
 Use a disposable test system with the normal media daemons and the app's

@@ -201,6 +201,9 @@ final class AvcProtocol {
 
     long submitted() { return submitted; }
 
+    // 旧帧迟到时仍要等当前请求的帧，播放器可能在回调前不再送包。
+    boolean awaitingLatest() { return pending.contains(submitted * 1000); }
+
     int takeTag(long pts) throws IOException {
         // B 帧可能改变输出顺序，按原时间戳找回 tag，禁止重复回传。
         if (!pending.remove(pts)) throw new IOException("Unmatched output timestamp");
