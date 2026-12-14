@@ -26,6 +26,16 @@ decode order only if the AVC component advertises the corresponding
 parameter. The guest retains the presentation clock. Components without
 that parameter can still buffer pictures until another sample arrives.
 
+## Check Photos import
+
+In a disposable guest, save a short local movie with a recognizable first
+frame to Photos. Check the grid **before** opening the movie. Expect an
+image and the duration, a hardware output for the preview, and no new
+`videocodecd` faults in the kernel log. Then open the tile and check that
+playback advances. Reopen Photos after a restart to check persistence.
+Use a fresh import for each run. A missing thumbnail from a previous
+failed import can stay blank even when playback works.
+
 ## Exercise AVPlayer
 
 Use a disposable test system with the normal media daemons and the app's
