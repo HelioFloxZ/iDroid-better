@@ -55,7 +55,11 @@ final class Kernel {
         ExitReport.finish();
         NetworkLink.start(c, home(c));
         panelPort = savedPort(c);  // of a system an earlier app process booted
-        if (panelAnswers()) return State.RUNNING;
+        if (panelAnswers()) {
+            if (video == null && Device.current(c) == Device.PHONE)
+                video = VideoDecoderLink.reattach(home(c));
+            return State.RUNNING;
+        }
         synchronized (bootLock) {
             killAll();  // what is left of a boot that no longer serves the panel
             ++generation;  // a watcher of the last boot's end belongs to that one, not this
@@ -148,15 +152,9 @@ final class Kernel {
         File ended = new File(home, "ikernel.reboot");
         ended.delete();  // what an earlier system said as it ended
         final int thisBoot = generation;
-        if (avc && device == Device.PHONE) {
-            try {
-                VideoDecoderLink link = new VideoDecoderLink(new File(home, "avc.sock"));
-                link.start();
-                video = link;
-                cmd.add(beforeExtra, AVC_DECODER);
-            } catch (IOException | RuntimeException e) {
-                Log.w(TAG, "AVC link unavailable, keeping the guest decoder");
-            }
+        if (device == Device.PHONE) {
+            video = VideoDecoderLink.forBoot(home, avc);
+            if (video != null) cmd.add(beforeExtra, AVC_DECODER);
         }
         try {
             process = new ProcessBuilder(cmd)

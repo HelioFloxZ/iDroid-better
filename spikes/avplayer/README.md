@@ -67,6 +67,28 @@ for i in range(180):
 grep '^frame=' build/avc/player.log | cut -d' ' -f3,4 | tr -d '\r' | diff -u build/avc/reference -
 ```
 
+### Range and reconnection checks
+
+For a full-range source, generate a clip with black and white patches plus
+a moving edge. Replace the movie in the disposable guest and repeat the test:
+
+```sh
+ffmpeg -f lavfi -i "nullsrc=s=320x192:r=24:d=6,geq=lum='if(between(Y,80,110),if(lt(X,N*2+16),180,70),if(lt(X,160),0,255))':cb='128':cr='128',setrange=full" \
+  -an -c:v libx264 -bf 0 -g 48 -pix_fmt yuv420p -color_range pc -crf 14 -movflags +faststart build/avc/full.mp4
+```
+
+For this clip use 144 frames at 24 fps, 320×192. Map each reference Y sample
+`b` to `round(16 + b * 219 / 255)` before hashing. The source spans 0–255.
+The guest requests video range (16–235). The link also maps full-range
+chroma to 16–240. Limited or unspecified decoder output passes through.
+
+When the Android app process exits while the guest stays up, the next app
+process reads the running boot's `avc.enabled` marker and reopens the listener.
+Check with a new playback session after reattaching to that panel. Editing
+`ikernel.args` should only affect the next boot. Starting a guest with the
+flag removed clears the marker. An in-flight decode cannot survive losing
+its Android codec.
+
 ## How it works and where it stops
 
 * The existing process-local probe observes decoder registration in

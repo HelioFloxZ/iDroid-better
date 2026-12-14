@@ -45,7 +45,29 @@ public final class AvcProtocolTest {
         }
     }
 
+    private static void videoRange() throws IOException {
+        AvcProtocol stream = open(header().putInt(4, 32).putInt(8, 32));
+        int chroma = stream.width * stream.height;
+        byte[] pixels = new byte[chroma * 3 / 2];
+        // Exercise every input level in Y, Cb and Cr, including neutral chroma.
+        for (int i = 0; i < chroma; i++) pixels[i] = (byte) i;
+        for (int i = 0; i < 256; i++) {
+            pixels[chroma + 2 * i] = (byte) i;
+            pixels[chroma + 2 * i + 1] = (byte) (255 - i);
+        }
+        byte[] original = pixels.clone();
+        stream.toVideoRange(pixels, false);
+        if (!Arrays.equals(pixels, original)) throw new AssertionError("rescaled video range");
+        stream.toVideoRange(pixels, true);
+        for (int i = 0; i < pixels.length; i++) {
+            int span = i < chroma ? 219 : 224;
+            long expected = 16 + Math.round((original[i] & 255) * span / 255.0);
+            if ((pixels[i] & 255) != expected) throw new AssertionError("420v level at " + i);
+        }
+    }
+
     public static void main(String[] args) throws IOException {
+        videoRange();
         ByteBuffer data = header();
         sample(data, 1, IDR);
         sample(data, 2, SLICE);

@@ -42,6 +42,42 @@ final class VideoDecoderLink implements Closeable {
 
     VideoDecoderLink(File path) { this.path = path; }
 
+    // The boot may outlive Android's app process. Remember what the running
+    // kernel was given, independently of edits to ikernel.args for the next boot.
+    private static final String ENABLED = "avc.enabled";
+
+    static VideoDecoderLink forBoot(File home, boolean requested) {
+        File marker = new File(home, ENABLED);
+        marker.delete();
+        if (!requested) return null;
+        VideoDecoderLink link = listen(home);
+        if (link != null) {
+            try {
+                if (!marker.createNewFile()) throw new IOException("Stale AVC marker");
+            } catch (IOException e) {
+                link.close();
+                Log.w(TAG, "Cannot record AVC boot, keeping the guest decoder");
+                return null;
+            }
+        }
+        return link;
+    }
+
+    static VideoDecoderLink reattach(File home) {
+        return new File(home, ENABLED).isFile() ? listen(home) : null;
+    }
+
+    private static VideoDecoderLink listen(File home) {
+        try {
+            VideoDecoderLink link = new VideoDecoderLink(new File(home, "avc.sock"));
+            link.start();
+            return link;
+        } catch (IOException | RuntimeException e) {
+            Log.w(TAG, "AVC link unavailable, keeping the guest decoder");
+            return null;
+        }
+    }
+
     synchronized void start() throws IOException {
         if (Build.VERSION.SDK_INT < 29) throw new IOException("Hardware codec identification requires API 29");
         if (closed || bound != null) throw new IllegalStateException("Link already used");
@@ -150,7 +186,7 @@ final class VideoDecoderLink implements Closeable {
         private CameraYuv packer;
         private byte[] pixels;
         private long delivered;
-        private boolean outputEos;
+        private boolean outputEos, fullRange;
 
         void run(LocalSocket socket) throws IOException, ErrnoException {
             stream = new AvcProtocol(new DataInputStream(socket.getInputStream()));
@@ -224,6 +260,12 @@ final class VideoDecoderLink implements Closeable {
 
         private boolean receive(DataOutputStream out, long waitUs) throws IOException {
             int index = codec.dequeueOutputBuffer(info, waitUs);
+            if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                MediaFormat format = codec.getOutputFormat();
+                fullRange = format.containsKey(MediaFormat.KEY_COLOR_RANGE)
+                        && format.getInteger(MediaFormat.KEY_COLOR_RANGE) == MediaFormat.COLOR_RANGE_FULL;
+                return true;
+            }
             if (index < 0) return index != MediaCodec.INFO_TRY_AGAIN_LATER;
             outputEos = (info.flags & EOS) != 0;
             int tag;
@@ -236,6 +278,7 @@ final class VideoDecoderLink implements Closeable {
             } finally {
                 codec.releaseOutputBuffer(index, false);
             }
+            stream.toVideoRange(pixels, fullRange);
             out.writeInt(tag);
             out.write(pixels);
             delivered++;

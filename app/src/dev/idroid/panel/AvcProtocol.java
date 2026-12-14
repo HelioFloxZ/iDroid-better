@@ -11,6 +11,8 @@ import java.util.HashSet;
 final class AvcProtocol {
     private static final int MAX_SAMPLE = 4 * 1024 * 1024;
     private static final int MAX_PENDING = 64;
+    private static final byte[] VIDEO_Y = videoLevels(235);
+    private static final byte[] VIDEO_UV = videoLevels(240);
     final int width, height;
     final ByteBuffer sps, pps;
     private final DataInputStream in;
@@ -18,6 +20,20 @@ final class AvcProtocol {
     private byte[] data = new byte[0];
     private int size = -1; // -1 between samples, 0 after the drain request
     private long submitted;
+
+    private static byte[] videoLevels(int peak) {
+        byte[] table = new byte[256];
+        for (int i = 0; i < table.length; i++) table[i] = (byte) (16 + (i * (peak - 16) + 127) / 255);
+        return table;
+    }
+
+    // The guest always publishes 420v. Only rescale explicitly full-range decoder output.
+    void toVideoRange(byte[] nv12, boolean fullRange) {
+        if (!fullRange) return;
+        int chroma = width * height;
+        for (int i = 0; i < chroma; i++) nv12[i] = VIDEO_Y[nv12[i] & 255];
+        for (int i = chroma; i < nv12.length; i++) nv12[i] = VIDEO_UV[nv12[i] & 255];
+    }
 
     AvcProtocol(DataInputStream in) throws IOException {
         this.in = in;
