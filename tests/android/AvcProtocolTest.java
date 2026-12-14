@@ -78,20 +78,23 @@ public final class AvcProtocolTest {
                 !stream.pps.equals(ByteBuffer.wrap(new byte[]{0, 0, 0, 1, 0x68, 1})))
             throw new AssertionError("AVC configuration");
         submit(stream, 1, IDR);
-        stream.checkReply(false); // no output yet
+        stream.checkReply(false, false); // presentation order may wait for more input
+        reject("decode order timeout", IOException.class, () -> stream.checkReply(false, true));
         submit(stream, 2, SLICE);
         submit(stream, 3, SLICE);
-        reject("early EOS", IOException.class, () -> stream.checkReply(true));
+        reject("early EOS", IOException.class, () -> stream.checkReply(true, false));
         reject("fractional tag", IOException.class, () -> stream.takeTag(1001));
         reject("unknown tag", IOException.class, () -> stream.takeTag(4000));
         if (stream.takeTag(1000) != 1 || !stream.awaitingLatest()) throw new AssertionError("late picture");
+        reject("late output is not current", IOException.class, () -> stream.checkReply(false, true));
         if (stream.takeTag(3000) != 3 || stream.awaitingLatest()) throw new AssertionError("latest picture");
+        stream.checkReply(false, true);
         reject("duplicate output", IOException.class, () -> stream.takeTag(3000));
         if (stream.readSample() != 0) throw new AssertionError("drain request");
-        reject("missing EOS", IOException.class, () -> stream.checkReply(false));
-        reject("missing frame", IOException.class, () -> stream.checkReply(true));
+        reject("missing EOS", IOException.class, () -> stream.checkReply(false, false));
+        reject("missing frame", IOException.class, () -> stream.checkReply(true, true));
         if (stream.takeTag(2000) != 2) throw new AssertionError("delayed frame");
-        stream.checkReply(true);
+        stream.checkReply(true, true);
         reject("sample after drain", IOException.class, stream::readSample);
 
         reject("magic", IOException.class, () -> open(header().putInt(0, 0)));

@@ -95,7 +95,10 @@ final class AvcProtocol {
         return (int) (pts / 1000);
     }
 
-    void checkReply(boolean outputEos) throws IOException {
+    void checkReply(boolean outputEos, boolean decodeOrder) throws IOException {
+        // 按解码顺序出帧时，空回复会让等待回调的播放器和等下一包的线程相互等待。
+        if (decodeOrder && size != 0 && awaitingLatest())
+            throw new IOException("Timed out waiting for the current AVC picture");
         if (outputEos != (size == 0) || (outputEos && !pending.isEmpty()))
             throw new IOException("Incomplete AVC drain");
     }

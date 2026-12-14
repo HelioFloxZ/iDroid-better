@@ -12,7 +12,10 @@ When the selected AVC decoder advertises
 the app requests decode order. A returned buffer still carries the
 tag of the input sample. The guest uses its original presentation time.
 The app waits up to 250 ms for the first available picture on each
-such request, returning as soon as it arrives. With the default decoder
+such request, returning as soon as it arrives. If the current picture
+is still missing at the deadline, close the session so VideoToolbox
+gets a decode failure instead of waiting for a callback that needs
+another input to make progress. With the default decoder
 configuration the app keeps the shorter wait after the initial picture
 so a reorder queue can fill. No stream headers are changed.
 
